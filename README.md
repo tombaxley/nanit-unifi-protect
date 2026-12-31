@@ -345,13 +345,24 @@ Remember to add your Home Assistant's IP to UFW on each container (ports 8554 an
 
 ## Health Check (Primary Only)
 
-The primary container includes an automated health check that monitors the RTMP stream and restarts the nanit container if it gets stuck in a connection failure loop.
+The primary container includes an automated health check that monitors every camera's RTMP stream and restarts the nanit container if one stops delivering video.
 
 ### How It Works
 
-A systemd timer runs `/opt/nanit/nanit-healthcheck.sh` every 3 minutes. The script queries the go2rtc API to check for active RTMP producers (cameras pushing streams). If no producers are active for **2 consecutive checks** (6 minutes), it automatically restarts the nanit container.
+A systemd timer runs `/opt/nanit/nanit-healthcheck.sh` every 3 minutes. For each camera listed in `session.json`, the script reads a few video packets directly from nanit's RTMP server, using `ffprobe` inside the go2rtc container. If a camera delivers no video for **2 consecutive checks**, it restarts the nanit container.
 
 This handles the common failure mode where nanit enters a "too many app connections" retry loop that never recovers without a manual restart.
+
+A restart briefly interrupts **all** cameras, so restarts are rate limited:
+
+| Situation | Restarts at most every |
+|---|---|
+| No camera is delivering video | 30 minutes |
+| Another camera is still working | 6 hours |
+
+This keeps one unplugged camera from repeatedly interrupting the others.
+
+> **Note:** A restart does not help if a camera was physically replaced. See [Stream stops after replacing a camera](#stream-stops-after-replacing-a-camera).
 
 ### Installation
 
@@ -375,10 +386,11 @@ Check health check logs:
 cat /var/log/nanit-healthcheck.log
 ```
 
-Verify the timer is running:
+The script only logs problems and recoveries, so an empty log is normal. It does not prove the checks are running, so verify that separately:
 
 ```bash
-systemctl status nanit-healthcheck.timer
+systemctl status nanit-healthcheck.timer     # should be active
+systemctl status nanit-healthcheck.service   # last run should show status=0/SUCCESS
 ```
 
 ### Configuration
@@ -386,6 +398,8 @@ systemctl status nanit-healthcheck.timer
 Edit `/opt/nanit/nanit-healthcheck.sh` to adjust:
 
 - `MAX_FAILURES` — consecutive failures before restart (default: 2)
+- `COOLDOWN_ALL_DOWN` — minimum seconds between restarts when no camera works (default: 1800)
+- `COOLDOWN_SOME_UP` — minimum seconds between restarts when another camera still works (default: 21600)
 - Timer interval — edit `/etc/systemd/system/nanit-healthcheck.timer` `OnUnitActiveSec` (default: 180 seconds)
 
 ## Troubleshooting
@@ -435,6 +449,28 @@ You can find a camera's current IP with:
 ```bash
 tcpdump -i eth0 port 1935 -n -c 5
 ```
+
+### Stream stops after replacing a camera
+
+The nanit container saves each camera's ID in `session.json` and does not refresh it, even after a restart. If you replace a physical camera, nanit keeps asking for the old one. In the logs you will see `bad handshake` errors for the old camera ID, about once an hour, and `No stream publisher registered yet` for that baby UID.
+
+To fix it, update the ID on the primary container while nanit is stopped (it rewrites the file while running):
+
+```bash
+cd /opt/nanit
+
+# Show the camera IDs Nanit currently has on your account
+curl -s -H "Authorization: $(jq -r .authToken data/session.json)" https://api.nanit.com/babies \
+  | jq '.babies[] | {uid, name, camera_uid}'
+
+docker stop nanit
+cp -p data/session.json data/session.json.bak
+jq '(.babies[] | select(.uid == "<BABY_UID>").camera_uid) = "<NEW_CAMERA_UID>"' \
+  data/session.json.bak > data/session.json
+docker start nanit
+```
+
+The baby UID stays the same, so `go2rtc.yaml` needs no changes. Leave the ONVIF `SerialNumber` as it is too, so Protect keeps treating it as the same camera.
 
 ### Both cameras show the same name in Protect
 
